@@ -1635,3 +1635,35 @@ func TestIgnoreStatusUpdates(t *testing.T) {
 		t.Errorf("Failed to update status on invalid resource: %v", err)
 	}
 }
+
+func TestSignatureFormatValidation(t *testing.T) {
+	policy := func(format string) ClusterImagePolicy {
+		return ClusterImagePolicy{
+			Spec: ClusterImagePolicySpec{
+				Images: []ImagePattern{{Glob: "ghcr.io/example/**"}},
+				Authorities: []Authority{{
+					Key:             &KeyRef{Data: validPublicKey},
+					SignatureFormat: format,
+				}},
+			},
+		}
+	}
+
+	for _, format := range []string{"", "legacy", "bundle"} {
+		cip := policy(format)
+		if err := cip.Validate(context.Background()); err != nil {
+			t.Errorf("signatureFormat %q: unexpected error: %v", format, err)
+		}
+	}
+
+	for _, format := range []string{"Bundle", "bndle"} {
+		cip := policy(format)
+		err := cip.Validate(context.Background())
+		if err == nil {
+			t.Fatalf("signatureFormat %q: expected an error", format)
+		}
+		if !strings.Contains(err.Error(), "must be one of legacy or bundle") {
+			t.Errorf("signatureFormat %q: unexpected error: %v", format, err)
+		}
+	}
+}
