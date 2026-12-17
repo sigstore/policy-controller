@@ -52,10 +52,10 @@ func (a ACRHelper) Get(registryURL string) (string, string, error) {
 		return "", "", fmt.Errorf("failed to obtain a credential: %w", err)
 	}
 
-	// We need to set the desired token policy to https://management.azure.com
-	// to get a token that can be used to authenticate to the Azure Container Registry.
+	// Request the ACR audience, which is the same across Azure clouds and
+	// is accepted when ARM-audience authentication is disabled.
 	opts := policy.TokenRequestOptions{
-		Scopes: []string{"https://management.azure.com/.default"},
+		Scopes: []string{"https://containerregistry.azure.net/.default"},
 	}
 	accessToken, err := azCred.GetToken(context.Background(), opts)
 	if err != nil {
@@ -88,5 +88,20 @@ func (a ACRHelper) List() (map[string]string, error) {
 }
 
 func isACR(registryURL string) bool {
-	return strings.HasSuffix(registryURL, ".azurecr.io")
+	host := registryURL
+	if i := strings.Index(host, "://"); i >= 0 {
+		host = host[i+3:]
+	}
+	if i := strings.Index(host, "/"); i >= 0 {
+		host = host[:i]
+	}
+	if i := strings.LastIndex(host, ":"); i >= 0 {
+		host = host[:i]
+	}
+	for _, suffix := range []string{".azurecr.io", ".azurecr.cn", ".azurecr.us"} {
+		if strings.HasSuffix(host, suffix) {
+			return true
+		}
+	}
+	return false
 }
