@@ -129,6 +129,12 @@ func (authority *Authority) Validate(ctx context.Context) *apis.FieldError {
 		}
 	}
 
+	switch authority.SignatureFormat {
+	case "", "legacy", "bundle":
+	default:
+		errs = errs.Also(apis.ErrInvalidValue(authority.SignatureFormat, "signatureFormat", "must be one of legacy or bundle"))
+	}
+
 	if len(authority.Sources) > 1 {
 		errs = errs.Also(apis.ErrInvalidValue("source", "source", "only single source is supported"))
 	} else {
