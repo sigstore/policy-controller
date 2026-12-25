@@ -25,7 +25,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -38,10 +37,11 @@ import (
 	"github.com/google/go-containerregistry/pkg/authn/k8schain"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
-	v1types "github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/sigstore/cosign/v3/pkg/cosign"
 	"github.com/sigstore/cosign/v3/pkg/cosign/bundle"
 	"github.com/sigstore/cosign/v3/pkg/oci"
+	"github.com/sigstore/cosign/v3/pkg/oci/empty"
+	"github.com/sigstore/cosign/v3/pkg/oci/mutate"
 	"github.com/sigstore/cosign/v3/pkg/oci/remote"
 	"github.com/sigstore/cosign/v3/pkg/oci/static"
 	"github.com/sigstore/policy-controller/pkg/apis/config"
@@ -3993,18 +3993,6 @@ func TestValidAttestationsOCI11Enabled_DISABLED(t *testing.T) {
 		return mockManifest, nil
 	}
 
-	// Create a mock signed image with DSSE envelope
-	dsseContent := []byte(`{"payload":"eyJmb28iOiJiYXIifQ==","signatures":[{"sig":"c2lnbmF0dXJl"}]}`)
-
-	//nolint:unparam // Success-only mock must retain the original function signature.
-	ociremoteSignedImage = func(name.Reference, ...remote.Option) (oci.SignedImage, error) {
-		return &mockSignedImage{
-			layers: []v1.Layer{
-				&mockLayer{content: dsseContent},
-			},
-		}, nil
-	}
-
 	// Should call OCI 1.1 path, not legacy
 	legacyCalled := false
 	//nolint:unparam // Failure-only mock must retain the original function signature.
@@ -4214,100 +4202,10 @@ func TestDiscoverAttestationsOCI11ReferrersFails(t *testing.T) {
 	}
 }
 
-// Mock types for testing
-type mockSignedImage struct {
-	layers []v1.Layer
-}
-
-func (m *mockSignedImage) Digest() (v1.Hash, error) {
-	return v1.Hash{}, nil
-}
-
-func (m *mockSignedImage) Signatures() (oci.Signatures, error) {
-	return nil, nil
-}
-
-func (m *mockSignedImage) Attestations() (oci.Signatures, error) {
-	return nil, nil
-}
-
-func (m *mockSignedImage) Attachment(name string) (oci.File, error) {
-	return nil, nil
-}
-
-func (m *mockSignedImage) Layers() ([]v1.Layer, error) {
-	return m.layers, nil
-}
-
-func (m *mockSignedImage) ConfigName() (v1.Hash, error) {
-	return v1.Hash{}, nil
-}
-
-func (m *mockSignedImage) ConfigFile() (*v1.ConfigFile, error) {
-	return nil, nil
-}
-
-func (m *mockSignedImage) RawConfigFile() ([]byte, error) {
-	return nil, nil
-}
-
-func (m *mockSignedImage) Manifest() (*v1.Manifest, error) {
-	return nil, nil
-}
-
-func (m *mockSignedImage) RawManifest() ([]byte, error) {
-	return nil, nil
-}
-
-func (m *mockSignedImage) LayerByDigest(hash v1.Hash) (v1.Layer, error) {
-	return nil, nil
-}
-
-func (m *mockSignedImage) LayerByDiffID(hash v1.Hash) (v1.Layer, error) {
-	return nil, nil
-}
-
-func (m *mockSignedImage) MediaType() (v1types.MediaType, error) {
-	return v1types.OCIManifestSchema1, nil
-}
-
-func (m *mockSignedImage) Size() (int64, error) {
-	return 0, nil
-}
-
-type mockLayer struct {
-	content []byte
-}
-
-func (m *mockLayer) Digest() (v1.Hash, error) {
-	return v1.Hash{}, nil
-}
-
-func (m *mockLayer) DiffID() (v1.Hash, error) {
-	return v1.Hash{}, nil
-}
-
-func (m *mockLayer) Compressed() (io.ReadCloser, error) {
-	return io.NopCloser(bytes.NewReader(m.content)), nil
-}
-
-func (m *mockLayer) Uncompressed() (io.ReadCloser, error) {
-	return io.NopCloser(bytes.NewReader(m.content)), nil
-}
-
-func (m *mockLayer) Size() (int64, error) {
-	return int64(len(m.content)), nil
-}
-
-func (m *mockLayer) MediaType() (v1types.MediaType, error) {
-	return v1types.OCILayer, nil
-}
-
 func TestProcessAttestationArtifact(t *testing.T) {
-	// Save original
-	origSignedImage := ociremoteSignedImage
+	origSignatures := ociremoteSignatures
 	defer func() {
-		ociremoteSignedImage = origSignedImage
+		ociremoteSignatures = origSignatures
 	}()
 
 	repo, _ := name.NewRepository("example.com/test")
@@ -4317,42 +4215,52 @@ func TestProcessAttestationArtifact(t *testing.T) {
 			Hex:       "abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234",
 		},
 	}
+	wantRef := "example.com/test@sha256:abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234"
+
+	// attestations returns a mock referrer holding n attestation layers.
+	attestations := func(n int) func(name.Reference, ...remote.Option) (oci.Signatures, error) {
+		return func(ref name.Reference, _ ...remote.Option) (oci.Signatures, error) {
+			if ref.String() != wantRef {
+				return nil, fmt.Errorf("unexpected referrer ref %s", ref)
+			}
+			sigs := empty.Signatures()
+			for i := 0; i < n; i++ {
+				att, err := static.NewAttestation([]byte(fmt.Sprintf(`{"payload":"%d"}`, i)))
+				if err != nil {
+					return nil, err
+				}
+				if sigs, err = mutate.AppendSignatures(sigs, false, att); err != nil {
+					return nil, err
+				}
+			}
+			return sigs, nil
+		}
+	}
 
 	tests := []struct {
-		name         string
-		descriptor   v1.Descriptor
-		mockImage    func(name.Reference, ...remote.Option) (oci.SignedImage, error)
-		wantErr      bool
-		wantSigCount int
+		name           string
+		descriptor     v1.Descriptor
+		mockSignatures func(name.Reference, ...remote.Option) (oci.Signatures, error)
+		wantErr        bool
+		wantSigCount   int
 	}{
 		{
-			name:       "valid DSSE envelope",
-			descriptor: descriptor,
-			mockImage: func(ref name.Reference, opts ...remote.Option) (oci.SignedImage, error) {
-				// Valid DSSE envelope with proper base64 payload
-				dsseContent := []byte(`{"payload":"eyJ0ZXN0IjoidmFsdWUifQ==","signatures":[{"sig":"c2lnbmF0dXJl"}]}`)
-				return &mockSignedImage{
-					layers: []v1.Layer{
-						&mockLayer{content: dsseContent},
-					},
-				}, nil
-			},
-			wantErr:      false,
-			wantSigCount: 1,
+			name:           "one attestation layer",
+			descriptor:     descriptor,
+			mockSignatures: attestations(1),
+			wantSigCount:   1,
 		},
 		{
-			name:       "multiple signatures in envelope",
-			descriptor: descriptor,
-			mockImage: func(ref name.Reference, opts ...remote.Option) (oci.SignedImage, error) {
-				dsseContent := []byte(`{"payload":"eyJ0ZXN0IjoidmFsdWUifQ==","signatures":[{"sig":"c2lnMQ=="},{"sig":"c2lnMg=="}]}`)
-				return &mockSignedImage{
-					layers: []v1.Layer{
-						&mockLayer{content: dsseContent},
-					},
-				}, nil
-			},
-			wantErr:      false,
-			wantSigCount: 2,
+			name:           "multiple attestation layers",
+			descriptor:     descriptor,
+			mockSignatures: attestations(2),
+			wantSigCount:   2,
+		},
+		{
+			name:           "no attestation layers",
+			descriptor:     descriptor,
+			mockSignatures: attestations(0),
+			wantSigCount:   0,
 		},
 		{
 			name: "invalid digest format",
@@ -4362,60 +4270,22 @@ func TestProcessAttestationArtifact(t *testing.T) {
 					Hex:       "invalid",
 				},
 			},
-			mockImage: func(ref name.Reference, opts ...remote.Option) (oci.SignedImage, error) {
-				return nil, nil
-			},
-			wantErr: true,
+			mockSignatures: attestations(1),
+			wantErr:        true,
 		},
 		{
-			name:       "failed to get signed image",
+			name:       "failed to fetch referrer",
 			descriptor: descriptor,
-			mockImage: func(ref name.Reference, opts ...remote.Option) (oci.SignedImage, error) {
+			mockSignatures: func(name.Reference, ...remote.Option) (oci.Signatures, error) {
 				return nil, errors.New("failed to fetch image")
 			},
 			wantErr: true,
-		},
-		{
-			name:       "no layers in image",
-			descriptor: descriptor,
-			mockImage: func(ref name.Reference, opts ...remote.Option) (oci.SignedImage, error) {
-				return &mockSignedImage{
-					layers: []v1.Layer{},
-				}, nil
-			},
-			wantErr: true,
-		},
-		{
-			name:       "invalid JSON in layer",
-			descriptor: descriptor,
-			mockImage: func(ref name.Reference, opts ...remote.Option) (oci.SignedImage, error) {
-				return &mockSignedImage{
-					layers: []v1.Layer{
-						&mockLayer{content: []byte("not json")},
-					},
-				}, nil
-			},
-			wantErr: true,
-		},
-		{
-			name:       "empty signatures array",
-			descriptor: descriptor,
-			mockImage: func(ref name.Reference, opts ...remote.Option) (oci.SignedImage, error) {
-				dsseContent := []byte(`{"payload":"eyJ0ZXN0IjoidmFsdWUifQ==","signatures":[]}`)
-				return &mockSignedImage{
-					layers: []v1.Layer{
-						&mockLayer{content: dsseContent},
-					},
-				}, nil
-			},
-			wantErr:      false,
-			wantSigCount: 0,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ociremoteSignedImage = tt.mockImage
+			ociremoteSignatures = tt.mockSignatures
 
 			sigs, err := processAttestationArtifact(tt.descriptor, repo, nil)
 
@@ -4429,6 +4299,17 @@ func TestProcessAttestationArtifact(t *testing.T) {
 	}
 }
 
+// passthroughVerifyAttestation returns the input attestations as if they
+// verified, for tests that exercise discovery logic without performing
+// real cryptographic verification.
+func passthroughVerifyAttestation(_ context.Context, atts oci.Signatures, _ v1.Hash, _ *cosign.CheckOpts) ([]oci.Signature, bool, error) {
+	sigs, err := atts.Get()
+	if err != nil {
+		return nil, false, err
+	}
+	return sigs, true, nil
+}
+
 func TestDiscoverAttestationsOCI11SuccessfulDiscovery(t *testing.T) {
 	ctx := context.Background()
 	ref := name.MustParseReference("example.com/test@sha256:abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234")
@@ -4438,11 +4319,14 @@ func TestDiscoverAttestationsOCI11SuccessfulDiscovery(t *testing.T) {
 	origResolve := ociremoteResolveDigest
 	origReferrers := ociremoteReferrers
 	origProcessAtt := testProcessAttestationArtifact
+	origVerifyAtt := cosignVerifyAttestation
 	defer func() {
 		ociremoteResolveDigest = origResolve
 		ociremoteReferrers = origReferrers
 		testProcessAttestationArtifact = origProcessAtt
+		cosignVerifyAttestation = origVerifyAtt
 	}()
+	cosignVerifyAttestation = passthroughVerifyAttestation
 
 	ociremoteResolveDigest = func(ref name.Reference, opts ...remote.Option) (name.Digest, error) {
 		return name.MustParseReference("example.com/test@sha256:abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234").(name.Digest), nil
@@ -4498,11 +4382,14 @@ func TestDiscoverAttestationsOCI11MixedArtifacts(t *testing.T) {
 	origResolve := ociremoteResolveDigest
 	origReferrers := ociremoteReferrers
 	origProcessAtt := testProcessAttestationArtifact
+	origVerifyAtt := cosignVerifyAttestation
 	defer func() {
 		ociremoteResolveDigest = origResolve
 		ociremoteReferrers = origReferrers
 		testProcessAttestationArtifact = origProcessAtt
+		cosignVerifyAttestation = origVerifyAtt
 	}()
+	cosignVerifyAttestation = passthroughVerifyAttestation
 
 	ociremoteResolveDigest = func(ref name.Reference, opts ...remote.Option) (name.Digest, error) {
 		return name.MustParseReference("example.com/test@sha256:abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234").(name.Digest), nil
@@ -4569,11 +4456,14 @@ func TestDiscoverAttestationsOCI11PartialProcessingFailure(t *testing.T) {
 	origResolve := ociremoteResolveDigest
 	origReferrers := ociremoteReferrers
 	origProcessAtt := testProcessAttestationArtifact
+	origVerifyAtt := cosignVerifyAttestation
 	defer func() {
 		ociremoteResolveDigest = origResolve
 		ociremoteReferrers = origReferrers
 		testProcessAttestationArtifact = origProcessAtt
+		cosignVerifyAttestation = origVerifyAtt
 	}()
+	cosignVerifyAttestation = passthroughVerifyAttestation
 
 	ociremoteResolveDigest = func(ref name.Reference, opts ...remote.Option) (name.Digest, error) {
 		return name.MustParseReference("example.com/test@sha256:abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234").(name.Digest), nil
